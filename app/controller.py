@@ -13,6 +13,14 @@
   单副本组只能用那个额外名额起候选，名额被占时排队等待。
 - 候选启动失败：释放名额，旧进程继续服务，可自动/手动重试。
 - 只有当组内所有副本的【实读值】都等于新版文本时才上报完成。
+
+功能开关重载（值班员在 /docs 手动触发，只作用于 dir-main）：
+- POST /reload 在【受理时刻】快照 ConfigMap 版号与 features.txt 正文，
+  可带 wait_seconds 延迟校验；等待期间不持锁，发版/试单/其他重载照常完成。
+- 等待结束后把快照转发给 dir-main 的【原样例进程】，由进程完成校验、
+  版号比较与生效；控制器只记录结果。
+- 进程初始开关关闭、生效版号为空；非法正文返回 400，迟到旧版返回 409，
+  两种失败都沿用进程当前的生效开关与版号。
 """
 from __future__ import annotations
 
@@ -31,7 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------- 常量与路径
@@ -56,6 +64,10 @@ SEED_KEYS = {
     "greeting.txt": "hello v1",
     "features.txt": "feature=off v1",
 }
+
+RELOAD_GROUP = "dir-main"          # 功能开关重载只发生在单副本目录挂载组
+RELOAD_TIMEOUT = 15.0              # 控制器转发一次重载到样例进程的超时（秒）
+RELOAD_MAX_RECORDS = 200           # 内存里保留的重载记录条数
 
 # 预置三个组：一个目录挂载组 + 两组 subPath（挂不同的键，一组一台、一组两台）
 GROUP_DEFS = {
@@ -158,6 +170,25 @@ STATE_LOCK = asyncio.Lock()
 HTTP = httpx.AsyncClient(timeout=1.5)
 _counter = 0
 
+# 功能开关重载记录（仅内存）。每次重载在受理时刻取 ConfigMap 版号与正文快照，
+# 之后交给 dir-main 的原样例进程校验并生效。
+RELOADS: list[dict] = []
+RELOAD_TASKS: set[asyncio.Task] = set()
+_RELOAD_SEQ = 0
+
+
+def reload_record(reload_id: str) -> dict | None:
+    for rec in RELOADS:
+        if rec["id"] == reload_id:
+            return rec
+    return None
+
+
+def update_reload(reload_id: str, **fields) -> None:
+    rec = reload_record(reload_id)
+    if rec is not None:
+        rec.update(fields)
+
 
 def total_desired() -> int:
     return sum(g.replicas for g in GROUPS.values())
@@ -165,6 +196,132 @@ def total_desired() -> int:
 
 def total_alive() -> int:
     return sum(g.alive_count() for g in GROUPS.values())
+
+
+# ---------------------------------------------------------------- 功能开关重载
+
+async def accept_reload(wait_seconds: float) -> dict:
+    """在受理时刻同步取得 ConfigMap 版号与 features.txt 正文快照。
+
+    只在这个瞬间与发版共用 STATE_LOCK，保证「版号 + 正文」成对一致；
+    之后的等待不持锁，因此发版/试单/其他重载在等待期间都能照常完成。
+    """
+    global _RELOAD_SEQ
+    async with STATE_LOCK:
+        version = load_version()
+        try:
+            text = read_key("features.txt")
+            read_error = None
+        except OSError as exc:
+            text = None
+            read_error = f"读取 features.txt 失败: {exc}"
+    _RELOAD_SEQ += 1
+    reload_id = f"reload-{_RELOAD_SEQ}-{int(time.time() * 1000)}"
+    rec = {
+        "id": reload_id,
+        "accepted_at": now_iso(),
+        "accepted_version": version,
+        "accepted_text": text,
+        "wait_seconds": float(wait_seconds),
+        "status": "waiting" if wait_seconds > 0 else "in_flight",
+        "outcome": None,
+        "error": read_error,
+        "http_status": None,
+        "effective_version_before": None,
+        "effective_version_after": None,
+        "effective_enabled_after": None,
+        "effective_feature_after": None,
+        "applied_text": None,        # 真正生效的正文（仅 applied 时有值）
+        "snapshot_note": None,       # 受理后等待期间又发生发版时的提示
+        "handled_by": None,          # 实际执行重载的样例进程
+        "started_at": None,
+        "finished_at": None,
+        "note": "受理时快照 ConfigMap 版号与正文；等待结束后转发给 dir-main 原进程校验",
+    }
+    RELOADS.append(rec)
+    if len(RELOADS) > RELOAD_MAX_RECORDS:
+        del RELOADS[: len(RELOADS) - RELOAD_MAX_RECORDS]
+    event(f"[{RELOAD_GROUP}] 受理重载 {reload_id}：受理版号=v{version} "
+          f"正文={_short(text)} 等待={wait_seconds}s")
+    return rec
+
+
+def _short(text: str | None, limit: int = 40) -> str:
+    if text is None:
+        return "<读取失败>"
+    flat = text.replace("\n", "\\n")
+    return flat if len(flat) <= limit else flat[:limit] + "…"
+
+
+def _reload_ready_member() -> Member | None:
+    g = GROUPS[RELOAD_GROUP]
+    ready = g.ready()
+    return ready[0] if ready else None
+
+
+async def run_reload(rec: dict) -> None:
+    """等待 → 找 dir-main 原进程 → 转发受理快照 → 记录该进程返回的结果。"""
+    reload_id = rec["id"]
+    if rec["wait_seconds"] > 0:
+        await asyncio.sleep(rec["wait_seconds"])
+    update_reload(reload_id, status="in_flight", started_at=now_iso())
+    m = _reload_ready_member()
+    if m is None:
+        update_reload(reload_id, status="failed", outcome="no_ready_process",
+                      error=f"{RELOAD_GROUP} 当前没有就绪进程，无法执行重载",
+                      finished_at=now_iso())
+        event(f"[{RELOAD_GROUP}] 重载 {reload_id} 失败：没有就绪进程")
+        return
+    update_reload(reload_id, handled_by={"id": m.id, "pid": m.proc.pid})
+    if rec["accepted_text"] is None:
+        update_reload(reload_id, status="failed", outcome="configmap_read_error",
+                      error=rec["error"], finished_at=now_iso())
+        event(f"[{RELOAD_GROUP}] 重载 {reload_id} 失败：{rec['error']}")
+        return
+    body = {"version": rec["accepted_version"], "text": rec["accepted_text"],
+            "reload_id": reload_id}
+    try:
+        r = await HTTP.post(f"http://127.0.0.1:{m.port}/reload", json=body,
+                            timeout=RELOAD_TIMEOUT)
+        data = r.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        update_reload(reload_id, status="failed", outcome="process_error",
+                      error=f"{m.id} 返回非 JSON 或不可达: {exc!r}",
+                      finished_at=now_iso())
+        event(f"[{RELOAD_GROUP}] 重载 {reload_id} 异常：{exc!r}")
+        return
+    note = None
+    if r.status_code in (200, 400, 409):
+        cur = load_version()
+        if rec["accepted_version"] != cur:
+            note = (f"受理版号 v{rec['accepted_version']}，"
+                    f"当前 ConfigMap 已到 v{cur}（等待期间发生发版）；"
+                    f"本记录按受理时快照处理")
+    outcome = data.get("outcome") or ("applied" if r.status_code == 200 else "error")
+    eff = data.get("effective") or {}
+    update_reload(
+        reload_id,
+        status="applied" if outcome == "applied" else outcome,
+        outcome=outcome,
+        http_status=r.status_code,
+        error=data.get("error"),
+        effective_version_before=(data.get("previous") or {}).get("version"),
+        effective_version_after=data.get("effective_version"),
+        effective_enabled_after=eff.get("enabled"),
+        effective_feature_after=eff,
+        applied_text=eff.get("body") if outcome == "applied" else None,
+        snapshot_note=note,
+        finished_at=now_iso(),
+    )
+    event(f"[{RELOAD_GROUP}] 重载 {reload_id} 结束：{outcome}"
+          f"（进程 {m.id}，生效版号={data.get('effective_version')}"
+          f"{'，错误: ' + data['error'] if data.get('error') else ''}）")
+
+
+def start_reload(rec: dict) -> None:
+    task = asyncio.create_task(run_reload(rec))
+    RELOAD_TASKS.add(task)
+    task.add_done_callback(RELOAD_TASKS.discard)
 
 
 # ---------------------------------------------------------------- 配置卷
@@ -466,6 +623,8 @@ async def lifespan(app: FastAPI):
     engine = asyncio.create_task(engine_loop())
     yield
     engine.cancel()
+    for task in list(RELOAD_TASKS):
+        task.cancel()
     for g in GROUPS.values():
         for m in g.members:
             try:
@@ -497,6 +656,13 @@ class PublishRequest(BaseModel):
     fail_start: bool = Field(False, description="让每个受影响组的首个候选启动失败（一次性）")
     group_options: dict[str, GroupOptions] = Field(default_factory=dict,
                                                    description="按组覆盖 delay/fail")
+
+
+class ReloadRequest(BaseModel):
+    wait_seconds: float = Field(
+        0, ge=0, le=3600,
+        description="校验前等待秒数；等待期间可继续发版/试单/其他重载。"
+                    "版号与正文在【受理时】快照。")
 
 
 @app.get("/configmap")
@@ -561,8 +727,13 @@ async def get_groups():
 
 
 @app.post("/groups/{name}/call")
-async def call_group(name: str):
-    """向组内随机一个【就绪】进程发请求，返回实际接单进程和它读到的配置。"""
+async def call_group(name: str, trial: bool = False, response: Response = None):
+    """向组内随机一个【就绪】进程发请求，返回实际接单进程和它读到的配置。
+
+    trial=true 时请求带试用参数，由接单进程按自己的生效开关放行(200)或
+    拒绝(403)；控制器把该状态码原样透传，两种情况下响应体都带进程实读
+    正文和生效版号。
+    """
     g = GROUPS.get(name)
     if not g:
         raise HTTPException(404, f"未知组 {name}（可选：{list(GROUPS)}）")
@@ -571,15 +742,22 @@ async def call_group(name: str):
         raise HTTPException(503, f"组 {name} 当前没有就绪进程")
     m = random.choice(ready)
     try:
-        r = await HTTP.get(f"http://127.0.0.1:{m.port}/serve")
+        r = await HTTP.get(f"http://127.0.0.1:{m.port}/serve",
+                           params={"trial": "true"} if trial else None)
     except httpx.HTTPError as exc:
         raise HTTPException(502, f"接单进程不可达: {exc!r}")
     data = r.json()
+    if response is not None:
+        response.status_code = r.status_code
     return {
         "group": name,
+        "http_status": r.status_code,
+        "trial_allowed": (data.get("trial") or {}).get("allowed"),
         "served_by": {"id": m.id, "pid": data["pid"], "port": m.port,
                       "fingerprint": (m.fingerprint or "")[:8] or None},
         "values_read_by_process": data["values"],
+        "effective_version": data.get("effective_version"),
+        "feature": data.get("feature"),
         "matches_target": (g.target_text is None
                            or data["values"].get(g.key or "", None) == g.target_text
                            or g.mode == "dir"),
@@ -598,6 +776,53 @@ async def retry_group(name: str):
         g.retry_at = None
         event(f"[{g.name}] 手动触发重试")
         return {"ok": True, "group": name, "status": g.status}
+
+
+@app.post("/reload")
+async def trigger_reload(req: ReloadRequest):
+    """值班员手动触发一次功能开关重载（由 dir-main 原样例进程执行）。
+
+    受理时即快照 ConfigMap 版号与 features.txt 正文，之后可设等待秒数；
+    等待期间发版、试单和其他重载照常进行。本接口立即返回受理记录，
+    处理进度与最终结果见 GET /reloads/{id}（或 GET /reloads）。
+    """
+    rec = await accept_reload(req.wait_seconds)
+    start_reload(rec)
+    return {"accepted": True, "reload": rec,
+            "note": "版号与正文已在受理时快照；等待结束后由 dir-main 原进程校验并生效"}
+
+
+@app.get("/reloads")
+def list_reloads(limit: int = 50):
+    """最近的重载记录（新的在前）。"""
+    return {"count": len(RELOADS), "reloads": list(reversed(RELOADS[-limit:]))}
+
+
+@app.get("/reloads/{reload_id}")
+def get_reload(reload_id: str):
+    rec = reload_record(reload_id)
+    if rec is None:
+        raise HTTPException(404, f"未知重载记录 {reload_id}")
+    return rec
+
+
+@app.get("/groups/{name}/feature")
+async def group_feature(name: str):
+    """查看组内某个就绪进程的生效开关与生效版号，以及它实读的正文。"""
+    g = GROUPS.get(name)
+    if not g:
+        raise HTTPException(404, f"未知组 {name}（可选：{list(GROUPS)}）")
+    ready = g.ready()
+    if not ready:
+        raise HTTPException(503, f"组 {name} 当前没有就绪进程")
+    m = ready[0]
+    try:
+        r = await HTTP.get(f"http://127.0.0.1:{m.port}/feature")
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"接单进程不可达: {exc!r}")
+    data = r.json()
+    data["served_by"] = {"id": m.id, "pid": m.proc.pid, "port": m.port}
+    return data
 
 
 @app.get("/rollouts")
